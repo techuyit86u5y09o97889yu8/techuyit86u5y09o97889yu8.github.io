@@ -219,11 +219,23 @@ async function getFrameAtTime(timeInSeconds) {
   return new Promise((resolve) => {
     const onSeeked = () => {
       videoEl.removeEventListener('seeked', onSeeked);
-      const canvas = new OffscreenCanvas(videoEl.videoWidth, videoEl.videoHeight);
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(videoEl, 0, 0);
-      canvas.transferToImageBitmap().then(resolve).catch(() => resolve(null));
+      try {
+        // 1. Crear canvas offscreen con las dimensiones reales del video
+        const canvas = new OffscreenCanvas(videoEl.videoWidth, videoEl.videoHeight);
+        const ctx = canvas.getContext('2d');
+        
+        // 2. Dibujar el frame actual del video
+        ctx.drawImage(videoEl, 0, 0);
+        
+        // 3. transferToImageBitmap() es SÍNCRONO, devuelve el objeto directamente
+        const bitmap = canvas.transferToImageBitmap();
+        resolve(bitmap);
+      } catch (err) {
+        console.error('❌ Error creando bitmap:', err);
+        resolve(null);
+      }
     };
+    
     videoEl.addEventListener('seeked', onSeeked, { once: true });
     videoEl.currentTime = timeInSeconds;
   });
