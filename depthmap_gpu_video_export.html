@@ -76,14 +76,11 @@
 
 <script type="module">
 import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.webgpu.min.mjs';
-import { FFmpeg } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.15/dist/esm/index.js';
-import { toBlobURL } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.2/dist/esm/index.js';
+import { Muxer, ArrayBufferTarget } from 'https://cdn.jsdelivr.net/npm/mp4-muxer@5.2.1/build/mp4-muxer.mjs';
 
 const MODEL_URL = 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx';
 const CACHE_NAME = 'modelos-onnx';
 const OUTPUT_FPS = 25;
-
-const FFMPEG_CORE_BASE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/esm';
 
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 
@@ -97,10 +94,8 @@ const SOFT = 0.08;
 
 let session, mode = 'orig';
 let depth = null, dW = SIZE, dH = SIZE;
+let depthView = null, cutout = null;
 
-// FFmpeg 实例
-let ffmpeg = null;
-let ffmpegReady = false;
 let exportedMp4Blob = null;
 
 // Variables de video
@@ -113,6 +108,7 @@ let totalFramesToProcess = 0;
 let processedFrames = [];
 let currentFrameCache = null;
 
+// --- LECTOR DE FPS ---
 async function getInputFps(file) {
   try {
     const buffer = await file.slice(0, 4096).arrayBuffer();
@@ -133,6 +129,7 @@ async function getInputFps(file) {
   return null;
 }
 
+// --- CARGA DEL MODELO ---
 async function fetchModel(url) {
   try {
     const cache = await caches.open(CACHE_NAME);
@@ -154,25 +151,6 @@ async function fetchModel(url) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-async function loadFFmpeg() {
-  statusEl.textContent = 'Descargando ffmpeg…';
-  try {
-    ffmpeg = new FFmpeg();
-    ffmpeg.on('log', ({ message }) => {
-      // 可选：console.log('[ffmpeg]', message);
-    });
-    const coreURL = await toBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.js`, 'text/javascript');
-    const wasmURL = await toBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.wasm`, 'application/wasm');
-    await ffmpeg.load({ coreURL, wasmURL });
-    ffmpegReady = true;
-    console.log('FFmpeg listo');
-  } catch (e) {
-    console.error('FFmpeg load failed:', e);
-    statusEl.textContent = 'Error cargando FFmpeg: ' + e.message;
-    ffmpegReady = false;
-  }
-}
-
 async function loadModel() {
   if (!navigator.gpu || !(await navigator.gpu.requestAdapter())) {
     statusEl.textContent = 'WebGPU no disponible. Revisa chrome://gpu';
@@ -182,7 +160,7 @@ async function loadModel() {
     const bytes = await fetchModel(MODEL_URL);
     statusEl.textContent = 'Inicializando WebGPU…';
     session = await ort.InferenceSession.create(bytes, { executionProviders: ['webgpu'] });
-    
+
     statusEl.textContent = 'Preparando pipelines (warmup)…';
     const t0 = performance.now();
     const res = await session.run({
@@ -191,14 +169,13 @@ async function loadModel() {
     await res[session.outputNames[0]].getData();
     statusEl.textContent = `Modelo listo en ${((performance.now() - t0) / 1000).toFixed(1)}s. Sube un video.`;
     $('file').disabled = false;
-    // 模型加载完成后立即下载 FFmpeg（不阻塞用户操作）
-    loadFFmpeg();
   } catch (e) {
     console.error(e);
     statusEl.textContent = 'Error cargando el modelo: ' + e.message;
   }
 }
 
+// --- PROCESAMIENTO DE IA ---
 function preprocess(source) {
   const c = document.createElement('canvas');
   c.width = c.height = SIZE;
@@ -248,6 +225,7 @@ function scaleToOriginal(fillPixel, origWidth, origHeight) {
   return big;
 }
 
+// --- EXTRACCIÓN DE FRAMES ---
 async function getFrameAtTime(timeInSeconds) {
   return new Promise((resolve) => {
     const onSeeked = () => {
@@ -268,6 +246,7 @@ async function getFrameAtTime(timeInSeconds) {
   });
 }
 
+// --- FLUJO DE TRABAJO DE VIDEO ---
 $('file').addEventListener('change', async (e) => {
   videoFile = e.target.files[0];
   if (!videoFile || !session) return;
@@ -275,9 +254,9 @@ $('file').addEventListener('change', async (e) => {
   statusEl.textContent = 'Analizando metadatos del video…';
   const url = URL.createObjectURL(videoFile);
   videoEl.src = url;
-  
+
   await new Promise(r => { videoEl.onloadedmetadata = r; });
-  
+
   videoDuration = videoEl.duration;
   inputFps = await getInputFps(videoFile) || 30;
   totalFramesToProcess = Math.ceil(videoDuration * OUTPUT_FPS);
@@ -294,7 +273,7 @@ $('file').addEventListener('change', async (e) => {
 $('bProcess').onclick = async () => {
   $('bProcess').disabled = true;
   $('progressContainer').style.display = 'block';
-  
+
   processedFrames = [];
   currentFrameCache = null;
   exportedMp4Blob = null;
@@ -307,7 +286,7 @@ $('bProcess').onclick = async () => {
 
   for (let i = 0; i < totalFramesToProcess; i++) {
     const time = i / OUTPUT_FPS;
-    
+
     const pct = Math.round((i / totalFramesToProcess) * 100);
     $('progressFill').style.width = pct + '%';
     $('progressText').textContent = `Procesando frame ${i+1}/${totalFramesToProcess} (${pct}%) - Tiempo: ${time.toFixed(2)}s`;
@@ -316,24 +295,24 @@ $('bProcess').onclick = async () => {
     if (!bitmap) continue;
 
     await estimateDepth(bitmap);
-    
+
     const dView = scaleToOriginal(v => { const g = Math.round(v * 255); return [g, g, g, 255]; }, width, height);
-    
+
     const depthBlob = await new Promise(resolve => {
       dView.toBlob(blob => resolve(blob), 'image/png');
     });
-    
-    processedFrames.push({ 
-      depthBlob, 
+
+    processedFrames.push({
+      depthBlob,
       time,
       width,
       height
     });
 
     ctx.drawImage(dView, 0, 0, canvas.width, canvas.height);
-    
+
     bitmap.close();
-    
+
     if (i % 50 === 0 && globalThis.gc) {
       globalThis.gc();
     }
@@ -341,60 +320,97 @@ $('bProcess').onclick = async () => {
 
   $('progressContainer').style.display = 'none';
   statusEl.textContent = `¡Procesamiento completo! ${totalFramesToProcess} frames generados a ${OUTPUT_FPS} FPS.`;
-  
+
   [...Object.values(btns), $('bDl')].forEach(b => b.disabled = false);
   $('frameScrubber').max = totalFramesToProcess - 1;
   $('frameScrubber').style.display = 'block';
   $('frameScrubber').value = 0;
-  
+
   showFrame(0, 'depth');
 
-  // 显示 Export MP4 按钮
   $('exportBtn').style.display = 'inline-block';
   $('exportBtn').disabled = false;
   $('exportBtn').onclick = exportMp4;
 };
 
+// --- EXPORTAR MP4 CON WebCodecs + mp4-muxer ---
 async function exportMp4() {
-  if (!ffmpegReady || !ffmpeg) {
-    statusEl.textContent = 'FFmpeg aún no está listo. Espera un momento…';
-    return;
-  }
   if (processedFrames.length === 0) return;
 
   $('exportBtn').disabled = true;
-  statusEl.textContent = 'Exportando MP4… (esto puede tardar)';
+  statusEl.textContent = 'Exportando MP4…';
 
   try {
-    // 清理虚拟文件系统
-    try { await ffmpeg.deleteDir('/'); } catch {}
-    await ffmpeg.createDir('/tmp');
+    const width = processedFrames[0].width;
+    const height = processedFrames[0].height;
 
-    // 写入所有深度帧
+    const config = {
+      codec: 'avc1.42001f',
+      width,
+      height,
+      bitrate: 2_000_000,
+      framerate: OUTPUT_FPS,
+    };
+
+    const { supported } = await VideoEncoder.isConfigSupported(config);
+    if (!supported) {
+      statusEl.textContent = 'Tu navegador no soporta codificación H.264, prueba con Chrome/Edge.';
+      $('exportBtn').disabled = false;
+      return;
+    }
+
+    const muxer = new Muxer({
+      target: new ArrayBufferTarget(),
+      video: {
+        codec: 'avc',
+        width,
+        height,
+      },
+      fastStart: 'in-memory',
+    });
+
+    const encoder = new VideoEncoder({
+      output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+      error: (e) => { throw e; },
+    });
+
+    encoder.configure(config);
+
     for (let i = 0; i < processedFrames.length; i++) {
-      const buf = new Uint8Array(await processedFrames[i].depthBlob.arrayBuffer());
-      await ffmpeg.writeFile(`/tmp/frame_${String(i).padStart(5, '0')}.png`, buf);
-      if (i % 20 === 0) {
-        statusEl.textContent = `Exportando MP4… escribiendo frame ${i+1}/${processedFrames.length}`;
+      const frame = processedFrames[i];
+      const img = await createImageBitmap(frame.depthBlob);
+
+      const videoFrame = new VideoFrame(img, {
+        timestamp: (i / OUTPUT_FPS) * 1_000_000,
+        duration: 1_000_000 / OUTPUT_FPS,
+      });
+
+      encoder.encode(videoFrame, { keyFrame: i % 60 === 0 });
+      videoFrame.close();
+      img.close();
+
+      if (encoder.encodeQueueSize > 10) {
+        await new Promise(resolve => {
+          const check = () => {
+            if (encoder.encodeQueueSize <= 5) resolve();
+            else setTimeout(check, 10);
+          };
+          check();
+        });
+      }
+
+      if (i % 10 === 0) {
+        statusEl.textContent = `Exportando MP4… ${i + 1}/${processedFrames.length}`;
       }
     }
 
-    statusEl.textContent = 'Exportando MP4… codificando video…';
+    await encoder.flush();
+    encoder.close();
 
-    // 使用 ffmpeg 合成 MP4
-    await ffmpeg.exec([
-      '-framerate', String(OUTPUT_FPS),
-      '-i', '/tmp/frame_%05d.png',
-      '-c:v', 'libx264',
-      '-pix_fmt', 'yuv420p',
-      '-preset', 'fast',
-      '-crf', '23',
-      '-movflags', '+faststart',
-      '/tmp/output.mp4'
-    ]);
+    muxer.finalize();
 
-    const data = await ffmpeg.readFile('/tmp/output.mp4');
-    exportedMp4Blob = new Blob([data.buffer], { type: 'video/mp4' });
+    const { buffer } = muxer.target;
+    exportedMp4Blob = new Blob([buffer], { type: 'video/mp4' });
 
     statusEl.textContent = `MP4 exportado (${(exportedMp4Blob.size / 1048576).toFixed(1)} MB). Pulsa "Download MP4".`;
     $('downloadBtn').style.display = 'inline-block';
@@ -408,8 +424,6 @@ async function exportMp4() {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
-    // 清理虚拟文件
-    try { await ffmpeg.deleteDir('/tmp'); } catch {}
   } catch (e) {
     console.error('Export MP4 failed:', e);
     statusEl.textContent = 'Error exportando MP4: ' + e.message;
@@ -417,13 +431,14 @@ async function exportMp4() {
   }
 }
 
+// --- VISUALIZACIÓN ---
 async function showFrame(index, m) {
   if (!processedFrames[index]) return;
   mode = m;
   const frame = processedFrames[index];
-  
+
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  
+
   if (m === 'orig') {
     const bitmap = await getFrameAtTime(frame.time);
     if (bitmap) {
@@ -450,7 +465,7 @@ async function showFrame(index, m) {
         alphaMap.height = frame.height;
         const actx = alphaMap.getContext('2d');
         actx.drawImage(depthImg, 0, 0);
-        
+
         const id = actx.getImageData(0, 0, alphaMap.width, alphaMap.height);
         for (let i = 0; i < id.data.length; i += 4) {
           const gray = id.data[i];
@@ -459,19 +474,19 @@ async function showFrame(index, m) {
           id.data[i + 3] = Math.round(a * 255);
         }
         actx.putImageData(id, 0, 0);
-        
+
         ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
         ctx.globalCompositeOperation = 'destination-in';
         ctx.drawImage(alphaMap, 0, 0, canvas.width, canvas.height);
         ctx.globalCompositeOperation = 'source-over';
-        
+
         bitmap.close();
         URL.revokeObjectURL(url);
       };
       depthImg.src = url;
     }
   }
-  
+
   for (const k in btns) btns[k].classList.toggle('active', k === m);
   $('sliderBox').classList.toggle('on', m === 'cut');
 }
@@ -494,7 +509,7 @@ $('thr').addEventListener('input', e => {
 $('bDl').onclick = async () => {
   const idx = parseInt($('frameScrubber').value);
   const frame = processedFrames[idx];
-  
+
   if (mode === 'depth') {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(frame.depthBlob);
