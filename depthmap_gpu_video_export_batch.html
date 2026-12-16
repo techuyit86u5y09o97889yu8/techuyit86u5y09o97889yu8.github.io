@@ -349,14 +349,29 @@ $('bProcess').onclick = async () => {
     }
     dctx.putImageData(id, 0, 0);
 
-    const depthCellW = Math.floor(dW / gridCols);
+        const depthCellW = Math.floor(dW / gridCols);
     const depthCellH = Math.floor(dH / gridRows);
+
+    // Crear un canvas temporal con la profundidad normalizada global (solo como fuente de píxeles)
+    const depthCanvas = document.createElement('canvas');
+    depthCanvas.width = dW;
+    depthCanvas.height = dH;
+    const dctx = depthCanvas.getContext('2d');
+    const id = dctx.createImageData(dW, dH);
+    for (let k = 0; k < depth.length; k++) {
+      const g = Math.round(depth[k] * 255);
+      id.data[k * 4 + 0] = g;
+      id.data[k * 4 + 1] = g;
+      id.data[k * 4 + 2] = g;
+      id.data[k * 4 + 3] = 255;
+    }
+    dctx.putImageData(id, 0, 0);
 
     for (let j = 0; j < bitmaps.length; j++) {
       const col = j % gridCols;
       const row = Math.floor(j / gridCols);
 
-      // Recortar la celda de profundidad y reescalarla al tamaño original del video
+      // 1. Recortar la celda de profundidad
       const cellCanvas = document.createElement('canvas');
       cellCanvas.width = width;
       cellCanvas.height = height;
@@ -369,6 +384,24 @@ $('bProcess').onclick = async () => {
         0, 0, width, height
       );
 
+      // 2. 🔑 NORMALIZAR LA CELDA INDIVIDUALMENTE
+      const cid = cctx.getImageData(0, 0, width, height);
+      let cmin = 255, cmax = 0;
+      for (let p = 0; p < cid.data.length; p += 4) {
+        const g = cid.data[p];
+        if (g < cmin) cmin = g;
+        if (g > cmax) cmax = g;
+      }
+      const range = (cmax - cmin) || 1;
+      for (let p = 0; p < cid.data.length; p += 4) {
+        const g = Math.round(((cid.data[p] - cmin) / range) * 255);
+        cid.data[p] = g;
+        cid.data[p + 1] = g;
+        cid.data[p + 2] = g;
+        cid.data[p + 3] = 255;
+      }
+      cctx.putImageData(cid, 0, 0);
+
       const depthBlob = await new Promise(resolve => {
         cellCanvas.toBlob(blob => resolve(blob), 'image/png');
       });
@@ -380,7 +413,6 @@ $('bProcess').onclick = async () => {
         height
       });
 
-      // Vista previa: mostrar el último frame procesado
       ctx.drawImage(cellCanvas, 0, 0, canvas.width, canvas.height);
     }
 
