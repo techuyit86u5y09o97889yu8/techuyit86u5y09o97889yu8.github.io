@@ -102,15 +102,19 @@ async function loadModel() {
   }
   try {
     const modelBytes = await fetchModel(MODEL_URL);
-    // Los .onnx.data deben registrarse como archivos externos en el sistema de archivos virtual de ORT.
     const dataBytes = await fetchModel(MODEL_DATA_URL);
     const dataName = MODEL_DATA_URL.split('/').pop();
-    const externalData = { [dataName]: dataBytes };
 
     statusEl.textContent = 'Inicializando WebGPU…';
     session = await ort.InferenceSession.create(modelBytes, {
       executionProviders: ['webgpu'],
-      externalData,
+      // externalData DEBE ser un array de { path, data }
+      externalData: [
+        {
+          path: './' + dataName,
+          data: dataBytes,
+        }
+      ],
     });
 
     // Calentamiento: compila shaders y pipelines con una entrada vacía de la misma forma
