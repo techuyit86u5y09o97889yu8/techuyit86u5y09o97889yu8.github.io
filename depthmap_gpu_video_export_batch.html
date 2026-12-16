@@ -81,7 +81,7 @@ import { Muxer, ArrayBufferTarget } from 'https://cdn.jsdelivr.net/npm/mp4-muxer
 const MODEL_URL = 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx';
 const CACHE_NAME = 'modelos-onnx';
 const OUTPUT_FPS = 25;
-const BATCH_SIZE = 5;
+const BATCH_SIZE = 3;
 
 ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
 
@@ -94,12 +94,9 @@ const MEAN = [0.485, 0.456, 0.406], STD = [0.229, 0.224, 0.225];
 const SOFT = 0.08;
 
 let session, mode = 'orig';
-let depth = null, dW = SIZE, dH = SIZE;
-let depthView = null, cutout = null;
-
+let dW = SIZE, dH = SIZE;
 let exportedMp4Blob = null;
 
-// Variables de video
 let videoFile = null;
 let videoEl = $('hiddenVideo');
 let inputFps = 30;
@@ -109,7 +106,6 @@ let totalFramesToProcess = 0;
 let processedFrames = [];
 let currentFrameCache = null;
 
-// --- LECTOR DE FPS ---
 async function getInputFps(file) {
   try {
     const buffer = await file.slice(0, 4096).arrayBuffer();
@@ -130,7 +126,6 @@ async function getInputFps(file) {
   return null;
 }
 
-// --- CARGA DEL MODELO ---
 async function fetchModel(url) {
   try {
     const cache = await caches.open(CACHE_NAME);
@@ -176,21 +171,6 @@ async function loadModel() {
   }
 }
 
-// --- PROCESAMIENTO DE IA (single frame, usado para warmup) ---
-function preprocess(source) {
-  const c = document.createElement('canvas');
-  c.width = c.height = SIZE;
-  const cx = c.getContext('2d');
-  cx.drawImage(source, 0, 0, SIZE, SIZE);
-  const px = cx.getImageData(0, 0, SIZE, SIZE).data;
-  const n = SIZE * SIZE, out = new Float32Array(3 * n);
-  for (let i = 0; i < n; i++)
-    for (let ch = 0; ch < 3; ch++)
-      out[ch * n + i] = (px[i * 4 + ch] / 255 - MEAN[ch]) / STD[ch];
-  return new ort.Tensor('float32', out, [1, 3, SIZE, SIZE]);
-}
-
-// --- PROCESAMIENTO DE IA (batch) ---
 function preprocessBatch(bitmaps) {
   const n = SIZE * SIZE;
   const batch = bitmaps.length;
@@ -219,7 +199,7 @@ function half2float(h) {
   return s * 2 ** (e - 15) * (1 + f / 1024);
 }
 
-function normalizeDepth(raw, d) {
+function normalizeDepth(raw) {
   let min = Infinity, max = -Infinity;
   for (const v of raw) { if (v < min) min = v; if (v > max) max = v; }
   const out = new Float32Array(raw.length);
@@ -234,20 +214,22 @@ async function estimateDepthBatch(bitmaps) {
   const t = res[session.outputNames[0]];
   const raw = await t.getData();
 
-  // dims: [batch, H, W] o [batch, 1, H, W]
-  dH = t.dims[t.dims.length - 2];
-  dW = t.dims[t.dims.length - 1];
+  // dims reales: [N, H, W] o [N, 1, H, W]
+  const dims = t.dims;
+  const outBatch = dims[0];
+  dH = dims[dims.length - 2];
+  dW = dims[dims.length - 1];
   const n = dH * dW;
 
   const isHalf = raw instanceof Uint16Array;
   const results = [];
-  for (let b = 0; b < batch; b++) {
+  for (let b = 0; b < outBatch; b++) {
     const slice = isHalf
       ? Float32Array.from(raw.subarray(b * n, (b + 1) * n), half2float)
       : raw.slice(b * n, (b + 1) * n);
-    results.push(normalizeDepth(slice, n));
+    results.push(normalizeDepth(slice));
   }
-  return results;
+  return { results, outBatch };
 }
 
 function scaleDepthToOriginal(depthArr, origWidth, origHeight) {
@@ -272,7 +254,6 @@ function scaleDepthToOriginal(depthArr, origWidth, origHeight) {
   return big;
 }
 
-// --- EXTRACCIÓN DE FRAMES ---
 async function getFrameAtTime(timeInSeconds) {
   return new Promise((resolve) => {
     const onSeeked = () => {
@@ -293,7 +274,6 @@ async function getFrameAtTime(timeInSeconds) {
   });
 }
 
-// --- FLUJO DE TRABAJO DE VIDEO ---
 $('file').addEventListener('change', async (e) => {
   videoFile = e.target.files[0];
   if (!videoFile || !session) return;
@@ -340,7 +320,6 @@ $('bProcess').onclick = async () => {
     $('progressFill').style.width = pct + '%';
     $('progressText').textContent = `Procesando frames ${i+1}-${i+batchCount}/${totalFramesToProcess} (${pct}%)`;
 
-    // Extraer bitmaps del lote (secuencial, pero el modelo se ejecuta una sola vez)
     const bitmaps = [];
     for (let j = 0; j < batchCount; j++) {
       const bm = await getFrameAtTime(batchTimes[j]);
@@ -348,11 +327,12 @@ $('bProcess').onclick = async () => {
     }
     if (bitmaps.length === 0) continue;
 
-    // Ejecutar modelo con batch real (size = bitmaps.length)
-    const depths = await estimateDepthBatch(bitmaps);
+    const { results, outBatch } = await estimateDepthBatch(bitmaps);
 
-    for (let j = 0; j < depths.length; j++) {
-      const dView = scaleDepthToOriginal(depths[j], width, height);
+    // Si el modelo devolvió menos frames que los enviados, procesar los restantes 1 a 1
+    const processedCount = Math.min(outBatch, bitmaps.length);
+    for (let j = 0; j < processedCount; j++) {
+      const dView = scaleDepthToOriginal(results[j], width, height);
       const depthBlob = await new Promise(resolve => {
         dView.toBlob(blob => resolve(blob), 'image/png');
       });
@@ -365,7 +345,22 @@ $('bProcess').onclick = async () => {
       ctx.drawImage(dView, 0, 0, canvas.width, canvas.height);
     }
 
-    // Liberar bitmaps
+    // Si el modelo no soportó batch completo, procesar los bitmaps restantes individualmente
+    for (let j = processedCount; j < bitmaps.length; j++) {
+      const single = await estimateDepthBatch([bitmaps[j]]);
+      const dView = scaleDepthToOriginal(single.results[0], width, height);
+      const depthBlob = await new Promise(resolve => {
+        dView.toBlob(blob => resolve(blob), 'image/png');
+      });
+      processedFrames.push({
+        depthBlob,
+        time: batchTimes[j],
+        width,
+        height
+      });
+      ctx.drawImage(dView, 0, 0, canvas.width, canvas.height);
+    }
+
     for (const bm of bitmaps) bm.close();
 
     if (i % 50 === 0 && globalThis.gc) {
@@ -388,7 +383,6 @@ $('bProcess').onclick = async () => {
   $('exportBtn').onclick = exportMp4;
 };
 
-// --- EXPORTAR MP4 CON WebCodecs + mp4-muxer ---
 async function exportMp4() {
   if (processedFrames.length === 0) return;
 
@@ -416,11 +410,7 @@ async function exportMp4() {
 
     const muxer = new Muxer({
       target: new ArrayBufferTarget(),
-      video: {
-        codec: 'avc',
-        width,
-        height,
-      },
+      video: { codec: 'avc', width, height },
       fastStart: 'in-memory',
     });
 
@@ -486,7 +476,6 @@ async function exportMp4() {
   }
 }
 
-// --- VISUALIZACIÓN ---
 async function showFrame(index, m) {
   if (!processedFrames[index]) return;
   mode = m;
