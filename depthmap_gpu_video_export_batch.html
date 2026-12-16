@@ -335,19 +335,7 @@ $('bProcess').onclick = async () => {
     // 4. Recortar la salida de profundidad en celdas y reescalar cada una al tamaño original
     //    La salida `depth` tiene dimensiones dW×dH (normalmente SIZE×SIZE, 518×518).
     //    La celda en la salida ocupa (dW/gridCols) × (dH/gridRows).
-    const depthCanvas = document.createElement('canvas');
-    depthCanvas.width = dW;
-    depthCanvas.height = dH;
-    const dctx = depthCanvas.getContext('2d');
-    const id = dctx.createImageData(dW, dH);
-    for (let k = 0; k < depth.length; k++) {
-      const g = Math.round(depth[k] * 255);
-      id.data[k * 4 + 0] = g;
-      id.data[k * 4 + 1] = g;
-      id.data[k * 4 + 2] = g;
-      id.data[k * 4 + 3] = 255;
-    }
-    dctx.putImageData(id, 0, 0);
+    
 
         const depthCellW = Math.floor(dW / gridCols);
     const depthCellH = Math.floor(dH / gridRows);
